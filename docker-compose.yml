@@ -1,0 +1,124 @@
+version: '3.8'
+
+services:
+  # RabbitMQ - сервис управления очередями
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: rabbitmq
+    ports:
+      # Management UI (можно закрыть в продакшене, оставлено для отладки)
+      - "15672:15672"
+    expose:
+      # Порт для AMQP соединений (внутренний, не публичный)
+      - "5672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # Selenium Hub - центральный узел Selenium Grid
+  selenium-hub:
+    image: selenium/hub:4.15.0
+    container_name: selenium-hub
+    expose:
+      # Порт доступен только внутри сети, не публично
+      - "4444"
+    environment:
+      GRID_MAX_SESSION: 5
+      GRID_BROWSER_TIMEOUT: 300
+      GRID_TIMEOUT: 300
+      SE_SESSION_REQUEST_TIMEOUT: 300
+      SE_NODE_SESSION_TIMEOUT: 300
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4444/wd/hub/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # Selenium Chrome Node - узел с браузером Chrome
+  selenium-chrome:
+    image: selenium/node-chrome:4.15.0
+    container_name: selenium-chrome
+    depends_on:
+      selenium-hub:
+        condition: service_healthy
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: 4442
+      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
+      SE_NODE_MAX_SESSIONS: 2
+      SE_NODE_SESSION_TIMEOUT: 300
+    # Увеличиваем shared memory для стабильной работы Chrome
+    shm_size: 2gb
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # FastAPI Service - публичный API для приема запросов
+  fastapi-service:
+    build:
+      context: ./backend/fastapi-service
+      dockerfile: Dockerfile
+    container_name: fastapi-service
+    ports:
+      # ЕДИНСТВЕННЫЙ публичный порт в системе
+      - "8000:8000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      RABBITMQ_QUEUE: browse_queue
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # Consumer Service - внутренний сервис для обработки задач
+  consumer-service:
+    build:
+      context: ./backend/consumer-service
+      dockerfile: Dockerfile
+    container_name: consumer-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      selenium-hub:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      RABBITMQ_QUEUE: browse_queue
+      SELENIUM_HUB_HOST: selenium-hub
+      SELENIUM_HUB_PORT: 4444
+    networks:
+      - app-network
+    restart: unless-stopped
+    # Масштабирование: можно запустить несколько consumer'ов
+    # docker-compose up --scale consumer-service=3
+
+networks:
+  app-network:
+    driver: bridge
